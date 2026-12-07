@@ -1,17 +1,16 @@
 /**
  * Bhorsha (ভরসা) Database Module
- * SQLite via sql.js (Pure JavaScript - no compilation required)
- * Tables: users, crops, dam_prices, crop_grades, disputes,
- *         middleman_scores, weather_settings, listings, offers,
- *         transactions, notifications
+ * MongoDB via official mongodb driver
+ * Collections: users, crops, dam_prices, crop_grades, disputes,
+ *              middleman_scores, weather_settings, listings, offers,
+ *              transactions, notifications, home_orders
  */
 
-const initSqlJs = require('sql.js');
-const fs = require('fs');
-const path = require('path');
+const { MongoClient } = require('mongodb');
 const bcrypt = require('bcryptjs');
 
-const DB_PATH = path.join(__dirname, 'bhorsha.db');
+const MONGODB_URI = process.env.MONGODB_URI || 'mongodb://127.0.0.1:27017/bhorsha';
+let client = null;
 let db = null;
 
 // Initial 25+ real-world crops with current DAM market benchmarks (BDT)
@@ -43,304 +42,143 @@ const SEED_CROPS = [
   { name_bn: 'লেবু (প্রতি হালি)', name_en: 'Lemon (4 pcs)', category: 'ফল', is_perishable: 1, icon: '🍋', wholesale: 20, retail: 35, trend: 'up' }
 ];
 
+function nowISO() {
+  return new Date().toISOString().replace('T', ' ').slice(0, 19);
+}
+
+function col(name) {
+  if (!db) throw new Error('MongoDB এখনও কানেক্ট হয়নি');
+  return db.collection(name);
+}
+
+async function getNextId(collectionName) {
+  const last = await col(collectionName).find({}, { projection: { id: 1 } }).sort({ id: -1 }).limit(1).toArray();
+  const maxId = last.length && typeof last[0].id === 'number' ? last[0].id : 0;
+  return maxId + 1;
+}
+
 async function initDB() {
-  const SQL = await initSqlJs();
+  client = new MongoClient(MONGODB_URI, { serverSelectionTimeoutMS: 8000 });
+  await client.connect();
+  db = client.db();
+  console.log(`✅ MongoDB সফলভাবে কানেক্ট হয়েছে: ${db.databaseName}`);
 
-  if (fs.existsSync(DB_PATH)) {
-    try {
-      const fileBuffer = fs.readFileSync(DB_PATH);
-      db = new SQL.Database(fileBuffer);
-      console.log(`✅ ডেটাবেস সফলভাবে লোড হয়েছে: ${DB_PATH}`);
-    } catch (e) {
-      console.warn('বিদ্যমান ডেটাবেস পড়তে সমস্যা, নতুন তৈরি করা হচ্ছে:', e.message);
-      db = new SQL.Database();
-    }
-  } else {
-    db = new SQL.Database();
-    console.log(`✅ নতুন ডেটাবেস তৈরি হয়েছে: ${DB_PATH}`);
-  }
+  await col('users').createIndex({ phone: 1 }, { unique: true });
+  await col('users').createIndex({ id: 1 }, { unique: true });
+  await col('crops').createIndex({ id: 1 }, { unique: true });
 
-  // Create tables
-  db.run(`
-    CREATE TABLE IF NOT EXISTS users (
-      id TEXT PRIMARY KEY,
-      name TEXT NOT NULL,
-      phone TEXT UNIQUE NOT NULL,
-      password_hash TEXT NOT NULL,
-      role TEXT NOT NULL CHECK(role IN ('admin', 'farmer', 'buyer')),
-      reputation_score INTEGER DEFAULT 100,
-      total_deals INTEGER DEFAULT 0,
-      location TEXT DEFAULT 'বাংলাদেশ',
-      avatar TEXT DEFAULT '🌾',
-      created_at TEXT DEFAULT (datetime('now'))
-    );
-
-    CREATE TABLE IF NOT EXISTS crops (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      name_bn TEXT NOT NULL,
-      name_en TEXT NOT NULL,
-      category TEXT NOT NULL,
-      is_perishable INTEGER DEFAULT 1,
-      icon TEXT DEFAULT '🥬',
-      unit TEXT DEFAULT 'কেজি',
-      created_at TEXT DEFAULT (datetime('now'))
-    );
-
-    CREATE TABLE IF NOT EXISTS dam_prices (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      crop_id INTEGER NOT NULL,
-      wholesale REAL NOT NULL,
-      retail REAL NOT NULL,
-      date_bn TEXT NOT NULL,
-      date_en TEXT NOT NULL,
-      market TEXT DEFAULT 'কারওয়ান বাজার',
-      trend TEXT DEFAULT 'stable' CHECK(trend IN ('up', 'down', 'stable')),
-      source TEXT DEFAULT 'DAM (কৃষি বিপণন অধিদপ্তর)',
-      created_at TEXT DEFAULT (datetime('now')),
-      FOREIGN KEY(crop_id) REFERENCES crops(id)
-    );
-
-    CREATE TABLE IF NOT EXISTS crop_grades (
-      id TEXT PRIMARY KEY,
-      user_id TEXT,
-      crop_id INTEGER,
-      crop_name TEXT DEFAULT 'টমেটো',
-      grade TEXT NOT NULL CHECK(grade IN ('A', 'B', 'C')),
-      confidence REAL NOT NULL,
-      reasons TEXT,
-      fair_price REAL,
-      grade_adjusted_price REAL,
-      created_at TEXT DEFAULT (datetime('now'))
-    );
-
-    CREATE TABLE IF NOT EXISTS disputes (
-      id TEXT PRIMARY KEY,
-      grade_id TEXT,
-      user_id TEXT,
-      user_name TEXT,
-      crop_name TEXT,
-      reason TEXT,
-      status TEXT DEFAULT 'open',
-      created_at TEXT DEFAULT (datetime('now'))
-    );
-
-    CREATE TABLE IF NOT EXISTS middleman_scores (
-      id TEXT PRIMARY KEY,
-      user_id TEXT,
-      crop_id INTEGER,
-      crop_name TEXT,
-      grade TEXT,
-      fair_price REAL NOT NULL,
-      offer_price REAL NOT NULL,
-      quantity REAL NOT NULL,
-      gap_percent REAL NOT NULL,
-      total_loss REAL NOT NULL,
-      is_fair INTEGER DEFAULT 0,
-      created_at TEXT DEFAULT (datetime('now'))
-    );
-
-    CREATE TABLE IF NOT EXISTS weather_settings (
-      id TEXT PRIMARY KEY,
-      day1_prob REAL DEFAULT 0,
-      day2_prob REAL DEFAULT 0,
-      day3_prob REAL DEFAULT 0,
-      is_perishable INTEGER DEFAULT 1,
-      alert_triggered INTEGER DEFAULT 0,
-      created_at TEXT DEFAULT (datetime('now'))
-    );
-
-    CREATE TABLE IF NOT EXISTS listings (
-      id TEXT PRIMARY KEY,
-      user_id TEXT,
-      farmer_name TEXT NOT NULL,
-      crop_id INTEGER,
-      crop_name TEXT NOT NULL,
-      quantity REAL NOT NULL,
-      expected_price REAL NOT NULL,
-      location TEXT,
-      grade TEXT DEFAULT 'A',
-      status TEXT DEFAULT 'open' CHECK(status IN ('open', 'accepted', 'declined', 'completed')),
-      created_at TEXT DEFAULT (datetime('now'))
-    );
-
-    CREATE TABLE IF NOT EXISTS offers (
-      id TEXT PRIMARY KEY,
-      listing_id TEXT NOT NULL,
-      buyer_id TEXT,
-      buyer_name TEXT NOT NULL,
-      buyer_phone TEXT,
-      offer_price REAL NOT NULL,
-      fair_price REAL,
-      gap_percent REAL,
-      is_fair INTEGER DEFAULT 0,
-      status TEXT DEFAULT 'pending' CHECK(status IN ('pending', 'accepted', 'declined', 'countered')),
-      counter_price REAL,
-      created_at TEXT DEFAULT (datetime('now')),
-      FOREIGN KEY(listing_id) REFERENCES listings(id)
-    );
-
-    CREATE TABLE IF NOT EXISTS transactions (
-      id TEXT PRIMARY KEY,
-      listing_id TEXT NOT NULL,
-      offer_id TEXT NOT NULL,
-      farmer_id TEXT,
-      farmer_name TEXT,
-      buyer_id TEXT,
-      buyer_name TEXT,
-      crop_name TEXT,
-      quantity REAL,
-      farmer_price REAL NOT NULL,
-      intermediary_price REAL,
-      consumer_price REAL,
-      farmer_share_percent REAL,
-      fair_price REAL,
-      escrow_step INTEGER DEFAULT 0,
-      escrow_log TEXT DEFAULT '[]',
-      tx_hash TEXT,
-      created_at TEXT DEFAULT (datetime('now')),
-      updated_at TEXT DEFAULT (datetime('now'))
-    );
-
-    CREATE TABLE IF NOT EXISTS notifications (
-      id TEXT PRIMARY KEY,
-      user_id TEXT,
-      title TEXT NOT NULL,
-      message TEXT NOT NULL,
-      type TEXT DEFAULT 'info',
-      is_read INTEGER DEFAULT 0,
-      created_at TEXT DEFAULT (datetime('now'))
-    );
-
-    CREATE TABLE IF NOT EXISTS home_orders (
-      id TEXT PRIMARY KEY,
-      listing_id TEXT NOT NULL,
-      crop_name TEXT NOT NULL,
-      farmer_name TEXT NOT NULL,
-      farmer_phone TEXT,
-      buyer_name TEXT NOT NULL,
-      buyer_phone TEXT NOT NULL,
-      quantity_kg REAL NOT NULL,
-      unit_price REAL NOT NULL,
-      total_price REAL NOT NULL,
-      delivery_address TEXT NOT NULL,
-      delivery_date TEXT,
-      note TEXT,
-      status TEXT DEFAULT 'pending' CHECK(status IN ('pending', 'confirmed', 'delivered', 'cancelled')),
-      created_at TEXT DEFAULT (datetime('now'))
-    );
-  `);
-
-  // Seed default admin and demo users
-  seedDefaultUsers();
-
-  // Seed crops and DAM prices if empty
-  seedCropsAndPrices();
-
-  saveDB();
+  await seedDefaultUsers();
+  await seedCropsAndPrices();
   return db;
 }
 
-function seedDefaultUsers() {
-  const adminCheck = queryOne("SELECT id FROM users WHERE phone = '01700000000'");
+async function seedDefaultUsers() {
+  const adminCheck = await col('users').findOne({ phone: '01700000000' });
   if (!adminCheck) {
     const adminPass = bcrypt.hashSync('admin123', 8);
     const farmerPass = bcrypt.hashSync('farmer123', 8);
     const buyerPass = bcrypt.hashSync('buyer123', 8);
+    const created = nowISO();
 
-    runSQL(`INSERT INTO users (id, name, phone, password_hash, role, reputation_score, location, avatar)
-            VALUES ('usr_admin', 'সিস্টেম অ্যাডমিন', '01700000000', ?, 'admin', 100, 'ঢাকা হেডকোয়ার্টার্স', '🛡️')`, [adminPass]);
-    runSQL(`INSERT INTO users (id, name, phone, password_hash, role, reputation_score, location, avatar)
-            VALUES ('usr_farmer', 'রহিম মিয়া (কৃষক)', '01800000000', ?, 'farmer', 98, 'নরসিংদী সদর', '👨‍🌾')`, [farmerPass]);
-    runSQL(`INSERT INTO users (id, name, phone, password_hash, role, reputation_score, location, avatar)
-            VALUES ('usr_buyer', 'ঢাকা পাইকারি আড়ত (করিম)', '01900000000', ?, 'buyer', 95, 'কারওয়ান বাজার, ঢাকা', '🏪')`, [buyerPass]);
+    await col('users').insertMany([
+      {
+        id: 'usr_admin',
+        name: 'সিস্টেম অ্যাডমিন',
+        phone: '01700000000',
+        password_hash: adminPass,
+        role: 'admin',
+        reputation_score: 100,
+        total_deals: 0,
+        location: 'ঢাকা হেডকোয়ার্টার্স',
+        avatar: '🛡️',
+        created_at: created
+      },
+      {
+        id: 'usr_farmer',
+        name: 'রহিম মিয়া (কৃষক)',
+        phone: '01800000000',
+        password_hash: farmerPass,
+        role: 'farmer',
+        reputation_score: 98,
+        total_deals: 0,
+        location: 'নরসিংদী সদর',
+        avatar: '👨‍🌾',
+        created_at: created
+      },
+      {
+        id: 'usr_buyer',
+        name: 'ঢাকা পাইকারি আড়ত (করিম)',
+        phone: '01900000000',
+        password_hash: buyerPass,
+        role: 'buyer',
+        reputation_score: 95,
+        total_deals: 0,
+        location: 'কারওয়ান বাজার, ঢাকা',
+        avatar: '🏪',
+        created_at: created
+      }
+    ]);
     console.log('✅ ডিফল্ট অ্যাডমিন এবং ডেমো ইউজার তৈরি সম্পন্ন হয়েছে');
   }
 }
 
-function seedCropsAndPrices() {
-  const cropCount = queryOne('SELECT COUNT(*) as c FROM crops');
-  if (!cropCount || cropCount.c === 0) {
-    console.log('🌱 ২৫+ ফসলের পাইকারি ও খুচরা তথ্য সিড করা হচ্ছে...');
-    for (const crop of SEED_CROPS) {
-      db.run(
-        `INSERT INTO crops (name_bn, name_en, category, is_perishable, icon, unit)
-         VALUES (?, ?, ?, ?, ?, 'কেজি')`,
-        [crop.name_bn, crop.name_en, crop.category, crop.is_perishable, crop.icon]
-      );
-      const insertedCrop = queryOne('SELECT id FROM crops WHERE name_bn = ?', [crop.name_bn]);
-      if (insertedCrop) {
-        db.run(
-          `INSERT INTO dam_prices (crop_id, wholesale, retail, date_bn, date_en, market, trend, source)
-           VALUES (?, ?, ?, '২০২৪-১১-১৭', '2024-11-17', 'কারওয়ান বাজার ও শ্যামবাজার', ?, 'DAM (কৃষি বিপণন অধিদপ্তর)')`,
-          [insertedCrop.id, crop.wholesale, crop.retail, crop.trend]
-        );
-      }
-    }
+async function seedCropsAndPrices() {
+  const cropCount = await col('crops').countDocuments();
+  if (cropCount === 0) {
+    console.log('🌱 ২৫+ ফসলের পাইকারি ও খুচরা তথ্য MongoDB-তে সিড করা হচ্ছে...');
+    const created = nowISO();
+    const cropDocs = [];
+    const priceDocs = [];
+    SEED_CROPS.forEach((crop, idx) => {
+      const id = idx + 1;
+      cropDocs.push({
+        id,
+        name_bn: crop.name_bn,
+        name_en: crop.name_en,
+        category: crop.category,
+        is_perishable: crop.is_perishable,
+        icon: crop.icon,
+        unit: 'কেজি',
+        created_at: created
+      });
+      priceDocs.push({
+        id,
+        crop_id: id,
+        wholesale: crop.wholesale,
+        retail: crop.retail,
+        date_bn: '২০২৪-১১-১৭',
+        date_en: '2024-11-17',
+        market: 'কারওয়ান বাজার ও শ্যামবাজার',
+        trend: crop.trend,
+        source: 'DAM (কৃষি বিপণন অধিদপ্তর)',
+        created_at: created
+      });
+    });
+    await col('crops').insertMany(cropDocs);
+    await col('dam_prices').insertMany(priceDocs);
     console.log('✅ ২৫+ ফসলের বাজার দর সিড সম্পন্ন হয়েছে');
   }
 }
 
-function queryAll(sql, params = []) {
-  try {
-    const stmt = db.prepare(sql);
-    if (params.length) stmt.bind(params);
-    const results = [];
-    while (stmt.step()) {
-      results.push(stmt.getAsObject());
-    }
-    stmt.free();
-    return results;
-  } catch (err) {
-    console.error('QueryAll ত্রুটি:', sql, err.message);
-    return [];
-  }
-}
-
-function queryOne(sql, params = []) {
-  const results = queryAll(sql, params);
-  return results.length > 0 ? results[0] : null;
-}
-
-function runSQL(sql, params = []) {
-  try {
-    db.run(sql, params);
-    saveDB();
-    return true;
-  } catch (err) {
-    console.error('RunSQL ত্রুটি:', sql, err.message);
-    return false;
-  }
-}
-
-function saveDB() {
-  try {
-    if (!db) return;
-    const data = db.export();
-    const buffer = Buffer.from(data);
-    fs.writeFileSync(DB_PATH, buffer);
-  } catch (err) {
-    console.error('ডেটাবেস সংরক্ষণে সমস্যা:', err.message);
-  }
-}
-
-function resetDB() {
-  db.run('DELETE FROM crop_grades');
-  db.run('DELETE FROM middleman_scores');
-  db.run('DELETE FROM disputes');
-  db.run('DELETE FROM offers');
-  db.run('DELETE FROM listings');
-  db.run('DELETE FROM transactions');
-  db.run('DELETE FROM weather_settings');
-  db.run('DELETE FROM notifications');
-  saveDB();
+async function resetDB() {
+  await Promise.all([
+    col('crop_grades').deleteMany({}),
+    col('middleman_scores').deleteMany({}),
+    col('disputes').deleteMany({}),
+    col('offers').deleteMany({}),
+    col('listings').deleteMany({}),
+    col('transactions').deleteMany({}),
+    col('weather_settings').deleteMany({}),
+    col('notifications').deleteMany({}),
+    col('home_orders').deleteMany({})
+  ]);
 }
 
 module.exports = {
   initDB,
-  queryAll,
-  queryOne,
-  runSQL,
-  saveDB,
+  col,
   resetDB,
+  getNextId,
+  nowISO,
   SEED_CROPS
 };

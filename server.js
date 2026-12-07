@@ -11,7 +11,7 @@ const path = require('path');
 const jwt = require('jsonwebtoken');
 const bcrypt = require('bcryptjs');
 const { v4: uuidv4 } = require('uuid');
-const { initDB, queryAll, queryOne, runSQL, resetDB } = require('./database');
+const { initDB, col, resetDB, getNextId, nowISO } = require('./database');
 
 const app = express();
 const PORT = process.env.PORT || 3000;
@@ -74,7 +74,7 @@ app.get('/api/health', (req, res) => {
 // ─── Authentication Routes ──────────────────────────────────────────────────
 
 // Register
-app.post('/api/auth/register', (req, res) => {
+app.post('/api/auth/register', async (req, res) => {
   try {
     const { name, phone, password, role, location } = req.body;
     if (!name || !phone || !password) {
@@ -82,7 +82,7 @@ app.post('/api/auth/register', (req, res) => {
     }
 
     const cleanPhone = phone.trim();
-    const existing = queryOne('SELECT id FROM users WHERE phone = ?', [cleanPhone]);
+    const existing = await col('users').findOne({ phone: cleanPhone }, { projection: { id: 1 } });
     if (existing) {
       return res.status(400).json({ success: false, error: 'এই মোবাইল নম্বরে ইতোমধ্যে অ্যাকাউন্ট রয়েছে' });
     }
@@ -92,11 +92,18 @@ app.post('/api/auth/register', (req, res) => {
     const userRole = role === 'admin' ? 'farmer' : (role || 'farmer'); // Prevent self-register as admin
     const avatar = userRole === 'farmer' ? '👨‍🌾' : '🏪';
 
-    runSQL(
-      `INSERT INTO users (id, name, phone, password_hash, role, location, avatar, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, datetime('now'))`,
-      [userId, name.trim(), cleanPhone, hash, userRole, location || 'বাংলাদেশ', avatar]
-    );
+    await col('users').insertOne({
+      id: userId,
+      name: name.trim(),
+      phone: cleanPhone,
+      password_hash: hash,
+      role: userRole,
+      reputation_score: 100,
+      total_deals: 0,
+      location: location || 'বাংলাদেশ',
+      avatar,
+      created_at: nowISO()
+    });
 
     const token = jwt.sign({ id: userId, name: name.trim(), phone: cleanPhone, role: userRole }, JWT_SECRET, { expiresIn: '7d' });
 
@@ -113,7 +120,7 @@ app.post('/api/auth/register', (req, res) => {
 });
 
 // Login
-app.post('/api/auth/login', (req, res) => {
+app.post('/api/auth/login', async (req, res) => {
   try {
     const { phone, password } = req.body;
     if (!phone || !password) {
@@ -121,7 +128,7 @@ app.post('/api/auth/login', (req, res) => {
     }
 
     const cleanPhone = phone.trim();
-    const user = queryOne('SELECT * FROM users WHERE phone = ?', [cleanPhone]);
+    const user = await col('users').findOne({ phone: cleanPhone });
     if (!user) {
       return res.status(401).json({ success: false, error: 'মোবাইল নম্বর বা পাসওয়ার্ড সঠিক নয়' });
     }
@@ -158,14 +165,14 @@ app.post('/api/auth/login', (req, res) => {
 });
 
 // Quick Demo Login (for judging / hassle-free evaluation)
-app.post('/api/auth/demo-login', (req, res) => {
+app.post('/api/auth/demo-login', async (req, res) => {
   try {
     const role = req.body.role || 'farmer';
     let phone = '01800000000';
     if (role === 'admin') phone = '01700000000';
     if (role === 'buyer') phone = '01900000000';
 
-    const user = queryOne('SELECT * FROM users WHERE phone = ?', [phone]);
+    const user = await col('users').findOne({ phone });
     if (!user) return res.status(404).json({ success: false, error: 'ডেমো অ্যাকাউন্ট তৈরি হয়নি' });
 
     const token = jwt.sign(
@@ -193,122 +200,217 @@ app.post('/api/auth/demo-login', (req, res) => {
 });
 
 // Current User Profile
-app.get('/api/auth/me', authMiddleware, (req, res) => {
-  const user = queryOne('SELECT id, name, phone, role, reputation_score, total_deals, location, avatar, created_at FROM users WHERE id = ?', [req.user.id]);
-  if (!user) return res.status(404).json({ success: false, error: 'ইউজার পাওয়া যায়নি' });
-  res.json({ success: true, user });
+app.get('/api/auth/me', authMiddleware, async (req, res) => {
+  try {
+    const user = await col('users').findOne(
+      { id: req.user.id },
+      { projection: { _id: 0, password_hash: 0 } }
+    );
+    if (!user) return res.status(404).json({ success: false, error: 'ইউজার পাওয়া যায়নি' });
+    res.json({ success: true, user });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
 });
 
 // ─── Crops & DAM Price Database ─────────────────────────────────────────────
 
+async function getLatestPriceMap() {
+  const allPrices = await col('dam_prices').find({}, { projection: { _id: 0 } }).sort({ id: -1 }).toArray();
+  const map = new Map();
+  for (const p of allPrices) {
+    if (!map.has(p.crop_id)) map.set(p.crop_id, p);
+  }
+  return map;
+}
+
 // Get all available crops
-app.get('/api/crops', (req, res) => {
-  const crops = queryAll('SELECT * FROM crops ORDER BY name_bn ASC');
-  res.json({ success: true, data: crops });
+app.get('/api/crops', async (req, res) => {
+  try {
+    const crops = await col('crops').find({}, { projection: { _id: 0 } }).sort({ name_bn: 1 }).toArray();
+    res.json({ success: true, data: crops });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
 });
 
 // Live Price Ticker (Wholesale & Retail for header marquee)
-app.get('/api/prices/ticker', (req, res) => {
-  const items = queryAll(`
-    SELECT c.name_bn, c.icon, c.unit, p.wholesale, p.retail, p.trend, p.market
-    FROM crops c
-    JOIN dam_prices p ON c.id = p.crop_id
-    GROUP BY c.id
-    ORDER BY p.id DESC
-    LIMIT 15
-  `);
-  res.json({ success: true, data: items });
+app.get('/api/prices/ticker', async (req, res) => {
+  try {
+    const [crops, priceMap] = await Promise.all([
+      col('crops').find({}, { projection: { _id: 0 } }).toArray(),
+      getLatestPriceMap()
+    ]);
+    const items = crops
+      .map(c => {
+        const p = priceMap.get(c.id);
+        if (!p) return null;
+        return {
+          name_bn: c.name_bn,
+          icon: c.icon,
+          unit: c.unit,
+          wholesale: p.wholesale,
+          retail: p.retail,
+          trend: p.trend,
+          market: p.market,
+          _pid: p.id || 0
+        };
+      })
+      .filter(Boolean)
+      .sort((a, b) => b._pid - a._pid)
+      .slice(0, 15)
+      .map(({ _pid, ...rest }) => rest);
+    res.json({ success: true, data: items });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
 });
 
 // Get prices with filter & detailed breakdown
-app.get('/api/prices', (req, res) => {
-  const cropFilter = req.query.crop;
-  let sql = `
-    SELECT c.id as crop_id, c.name_bn, c.name_en, c.category, c.icon, c.is_perishable, c.unit,
-           p.id as price_id, p.wholesale, p.retail, p.date_bn, p.market, p.trend, p.source
-    FROM crops c
-    JOIN dam_prices p ON c.id = p.crop_id
-  `;
-  const params = [];
-  if (cropFilter) {
-    sql += ` WHERE c.name_bn LIKE ? OR c.name_en LIKE ? `;
-    params.push(`%${cropFilter}%`, `%${cropFilter}%`);
+app.get('/api/prices', async (req, res) => {
+  try {
+    const cropFilter = (req.query.crop || '').trim();
+    const filter = cropFilter
+      ? { $or: [{ name_bn: { $regex: cropFilter, $options: 'i' } }, { name_en: { $regex: cropFilter, $options: 'i' } }] }
+      : {};
+    const [crops, priceMap] = await Promise.all([
+      col('crops').find(filter, { projection: { _id: 0 } }).sort({ category: 1, name_bn: 1 }).toArray(),
+      getLatestPriceMap()
+    ]);
+    const prices = crops
+      .map(c => {
+        const p = priceMap.get(c.id);
+        if (!p) return null;
+        return {
+          crop_id: c.id,
+          name_bn: c.name_bn,
+          name_en: c.name_en,
+          category: c.category,
+          icon: c.icon,
+          is_perishable: c.is_perishable,
+          unit: c.unit,
+          price_id: p.id,
+          wholesale: p.wholesale,
+          retail: p.retail,
+          date_bn: p.date_bn,
+          market: p.market,
+          trend: p.trend,
+          source: p.source
+        };
+      })
+      .filter(Boolean);
+    res.json({ success: true, count: prices.length, data: prices });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
   }
-  sql += ` GROUP BY c.id ORDER BY c.category, c.name_bn ASC`;
-
-  const prices = queryAll(sql, params);
-  res.json({ success: true, count: prices.length, data: prices });
 });
 
 // Instant Search Crop & Auto-match Price
-app.get('/api/prices/search', (req, res) => {
-  const query = (req.query.q || '').trim();
-  if (!query) {
-    return res.json({ success: true, data: [] });
+app.get('/api/prices/search', async (req, res) => {
+  try {
+    const query = (req.query.q || '').trim();
+    if (!query) return res.json({ success: true, data: [] });
+
+    const regex = { $regex: query, $options: 'i' };
+    const [crops, priceMap] = await Promise.all([
+      col('crops')
+        .find({ $or: [{ name_bn: regex }, { name_en: regex }, { category: regex }] }, { projection: { _id: 0 } })
+        .sort({ name_bn: 1 })
+        .limit(10)
+        .toArray(),
+      getLatestPriceMap()
+    ]);
+
+    const results = crops
+      .map(c => {
+        const p = priceMap.get(c.id);
+        if (!p) return null;
+        return {
+          crop_id: c.id,
+          name_bn: c.name_bn,
+          name_en: c.name_en,
+          category: c.category,
+          icon: c.icon,
+          is_perishable: c.is_perishable,
+          unit: c.unit,
+          wholesale: p.wholesale,
+          retail: p.retail,
+          date_bn: p.date_bn,
+          trend: p.trend,
+          market: p.market,
+          source: p.source,
+          spread_percent: p.wholesale ? parseFloat((((p.retail - p.wholesale) / p.wholesale) * 100).toFixed(1)) : 0
+        };
+      })
+      .filter(Boolean);
+
+    res.json({ success: true, query, data: results });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
   }
-
-  const results = queryAll(`
-    SELECT c.id as crop_id, c.name_bn, c.name_en, c.category, c.icon, c.is_perishable, c.unit,
-           p.wholesale, p.retail, p.date_bn, p.trend, p.market, p.source,
-           ROUND((p.retail - p.wholesale) / p.wholesale * 100, 1) as spread_percent
-    FROM crops c
-    JOIN dam_prices p ON c.id = p.crop_id
-    WHERE c.name_bn LIKE ? OR c.name_en LIKE ? OR c.category LIKE ?
-    GROUP BY c.id
-    ORDER BY c.name_bn ASC
-    LIMIT 10
-  `, [`%${query}%`, `%${query}%`, `%${query}%`]);
-
-  res.json({ success: true, query, data: results });
 });
 
 // Price Compare between Wholesale & Retail with Grade Adjustments
-app.get('/api/prices/compare/:cropId', (req, res) => {
-  const crop = queryOne(`
-    SELECT c.*, p.wholesale, p.retail, p.trend, p.date_bn, p.market
-    FROM crops c
-    JOIN dam_prices p ON c.id = p.crop_id
-    WHERE c.id = ?
-    ORDER BY p.id DESC LIMIT 1
-  `, [req.params.cropId]);
+app.get('/api/prices/compare/:cropId', async (req, res) => {
+  try {
+    const cropIdNum = parseInt(req.params.cropId, 10);
+    const cropDoc = await col('crops').findOne({ id: cropIdNum }, { projection: { _id: 0 } });
+    const latestPrice = await col('dam_prices').findOne({ crop_id: cropIdNum }, { sort: { id: -1 }, projection: { _id: 0 } });
+    if (!cropDoc || !latestPrice) return res.status(404).json({ success: false, error: 'ফসল পাওয়া যায়নি' });
 
-  if (!crop) return res.status(404).json({ success: false, error: 'ফসল পাওয়া যায়নি' });
+    const crop = {
+      ...cropDoc,
+      wholesale: latestPrice.wholesale,
+      retail: latestPrice.retail,
+      trend: latestPrice.trend,
+      date_bn: latestPrice.date_bn,
+      market: latestPrice.market
+    };
 
-  // Grade adjustment calculations
-  const gradeA = parseFloat((crop.wholesale * 1.15).toFixed(2));
-  const gradeB = parseFloat((crop.wholesale * 1.00).toFixed(2));
-  const gradeC = parseFloat((crop.wholesale * 0.85).toFixed(2));
-  const middlemanMargin = parseFloat((crop.retail - crop.wholesale).toFixed(2));
-  const middlemanMarginPct = parseFloat(((middlemanMargin / crop.wholesale) * 100).toFixed(1));
+    const gradeA = parseFloat((crop.wholesale * 1.15).toFixed(2));
+    const gradeB = parseFloat((crop.wholesale * 1.00).toFixed(2));
+    const gradeC = parseFloat((crop.wholesale * 0.85).toFixed(2));
+    const middlemanMargin = parseFloat((crop.retail - crop.wholesale).toFixed(2));
+    const middlemanMarginPct = parseFloat(((middlemanMargin / crop.wholesale) * 100).toFixed(1));
 
-  res.json({
-    success: true,
-    crop,
-    grades: {
-      A: { price: gradeA, label: 'সেরা মান (A)', formula: 'পাইকারি + ১৫%' },
-      B: { price: gradeB, label: 'মাঝারি মান (B)', formula: 'পাইকারি ভিত্তি দর' },
-      C: { price: gradeC, label: 'কম মান (C)', formula: 'পাইকারি - ১৫%' }
-    },
-    spread: {
-      gap_bdt: middlemanMargin,
-      gap_pct: middlemanMarginPct,
-      summary: `পাইকারি থেকে খুচরা বাজারে মধ্যস্বত্বভোগীদের মোট মুনাফা প্রায় ${middlemanMarginPct}% (৳${middlemanMargin}/কেজি)`
-    }
-  });
+    res.json({
+      success: true,
+      crop,
+      grades: {
+        A: { price: gradeA, label: 'সেরা মান (A)', formula: 'পাইকারি + ১৫%' },
+        B: { price: gradeB, label: 'মাঝারি মান (B)', formula: 'পাইকারি ভিত্তি দর' },
+        C: { price: gradeC, label: 'কম মান (C)', formula: 'পাইকারি - ১৫%' }
+      },
+      spread: {
+        gap_bdt: middlemanMargin,
+        gap_pct: middlemanMarginPct,
+        summary: `পাইকারি থেকে খুচরা বাজারে মধ্যস্বত্বভোগীদের মোট মুনাফা প্রায় ${middlemanMarginPct}% (৳${middlemanMargin}/কেজি)`
+      }
+    });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
 });
 
 // ─── Crop Grading (AI Vision Results Saved) ─────────────────────────────────
-app.post('/api/grades', optionalAuth, (req, res) => {
+app.post('/api/grades', optionalAuth, async (req, res) => {
   try {
     const { crop_id, crop_name, grade, confidence, reasons, fair_price, grade_adjusted_price } = req.body;
     const id = 'grd_' + uuidv4().substr(0, 10);
     const userId = req.user ? req.user.id : 'guest_farmer';
 
-    runSQL(
-      `INSERT INTO crop_grades (id, user_id, crop_id, crop_name, grade, confidence, reasons, fair_price, grade_adjusted_price, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))`,
-      [id, userId, crop_id || 1, crop_name || 'টমেটো', grade, confidence, JSON.stringify(reasons || []), fair_price || 35, grade_adjusted_price || 40.25]
-    );
+    await col('crop_grades').insertOne({
+      id,
+      user_id: userId,
+      crop_id: crop_id || 1,
+      crop_name: crop_name || 'টমেটো',
+      grade,
+      confidence,
+      reasons: JSON.stringify(reasons || []),
+      fair_price: fair_price || 35,
+      grade_adjusted_price: grade_adjusted_price || 40.25,
+      created_at: nowISO()
+    });
 
     res.json({ success: true, id, message: 'গ্রেডিং ফলাফল সংরক্ষিত হয়েছে' });
   } catch (err) {
@@ -316,24 +418,33 @@ app.post('/api/grades', optionalAuth, (req, res) => {
   }
 });
 
-app.get('/api/grades', (req, res) => {
-  const grades = queryAll('SELECT * FROM crop_grades ORDER BY created_at DESC LIMIT 25');
-  res.json({ success: true, data: grades });
+app.get('/api/grades', async (req, res) => {
+  try {
+    const grades = await col('crop_grades').find({}, { projection: { _id: 0 } }).sort({ created_at: -1 }).limit(25).toArray();
+    res.json({ success: true, data: grades });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
 });
 
 // ─── Disputes ───────────────────────────────────────────────────────────────
-app.post('/api/disputes', optionalAuth, (req, res) => {
+app.post('/api/disputes', optionalAuth, async (req, res) => {
   try {
     const { grade_id, crop_name, reason } = req.body;
     const id = 'dsp_' + uuidv4().substr(0, 10);
     const userId = req.user ? req.user.id : 'guest_farmer';
     const userName = req.user ? req.user.name : 'বেনামী কৃষক';
 
-    runSQL(
-      `INSERT INTO disputes (id, grade_id, user_id, user_name, crop_name, reason, status, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, 'open', datetime('now'))`,
-      [id, grade_id || '', userId, userName, crop_name || 'টমেটো', reason || 'AI গ্রেড নিয়ে আপত্তি']
-    );
+    await col('disputes').insertOne({
+      id,
+      grade_id: grade_id || '',
+      user_id: userId,
+      user_name: userName,
+      crop_name: crop_name || 'টমেটো',
+      reason: reason || 'AI গ্রেড নিয়ে আপত্তি',
+      status: 'open',
+      created_at: nowISO()
+    });
 
     res.json({ success: true, id, message: 'আপত্তি নথিভুক্ত হয়েছে! অ্যাডমিন প্যানেল পর্যালোচনা করবে।' });
   } catch (err) {
@@ -341,13 +452,17 @@ app.post('/api/disputes', optionalAuth, (req, res) => {
   }
 });
 
-app.get('/api/disputes', (req, res) => {
-  const disputes = queryAll('SELECT * FROM disputes ORDER BY created_at DESC');
-  res.json({ success: true, data: disputes });
+app.get('/api/disputes', async (req, res) => {
+  try {
+    const disputes = await col('disputes').find({}, { projection: { _id: 0 } }).sort({ created_at: -1 }).toArray();
+    res.json({ success: true, data: disputes });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
 });
 
 // ─── Middleman Score Engine (দালাল ধরা স্কোর) ────────────────────────────────
-app.post('/api/middleman-score', optionalAuth, (req, res) => {
+app.post('/api/middleman-score', optionalAuth, async (req, res) => {
   try {
     const { crop_id, crop_name, grade, fair_price, offer_price, quantity } = req.body;
     if (!fair_price || !offer_price || !quantity) {
@@ -364,11 +479,20 @@ app.post('/api/middleman-score', optionalAuth, (req, res) => {
     const id = 'mms_' + uuidv4().substr(0, 10);
     const userId = req.user ? req.user.id : 'guest_farmer';
 
-    runSQL(
-      `INSERT INTO middleman_scores (id, user_id, crop_id, crop_name, grade, fair_price, offer_price, quantity, gap_percent, total_loss, is_fair, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))`,
-      [id, userId, crop_id || 1, crop_name || 'টমেটো', grade || 'A', fair, offer, qty, gap_percent, total_loss, is_fair ? 1 : 0]
-    );
+    await col('middleman_scores').insertOne({
+      id,
+      user_id: userId,
+      crop_id: crop_id || 1,
+      crop_name: crop_name || 'টমেটো',
+      grade: grade || 'A',
+      fair_price: fair,
+      offer_price: offer,
+      quantity: qty,
+      gap_percent,
+      total_loss,
+      is_fair: is_fair ? 1 : 0,
+      created_at: nowISO()
+    });
 
     res.json({
       success: true,
@@ -843,7 +967,7 @@ app.get('/api/weather/live', async (req, res) => {
   }
 });
 
-app.post('/api/weather', (req, res) => {
+app.post('/api/weather', async (req, res) => {
   try {
     const { day1, day2, day3, is_perishable } = req.body;
     const days = [
@@ -857,11 +981,15 @@ app.post('/api/weather', (req, res) => {
     const first_alert_day = alert ? high_rain_days[0].day : null;
 
     const id = 'wth_' + uuidv4().substr(0, 10);
-    runSQL(
-      `INSERT INTO weather_settings (id, day1_prob, day2_prob, day3_prob, is_perishable, alert_triggered, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, datetime('now'))`,
-      [id, days[0].probability, days[1].probability, days[2].probability, is_perishable ? 1 : 0, alert ? 1 : 0]
-    );
+    await col('weather_settings').insertOne({
+      id,
+      day1_prob: days[0].probability,
+      day2_prob: days[1].probability,
+      day3_prob: days[2].probability,
+      is_perishable: is_perishable ? 1 : 0,
+      alert_triggered: alert ? 1 : 0,
+      created_at: nowISO()
+    });
 
     res.json({
       success: true,
@@ -878,22 +1006,32 @@ app.post('/api/weather', (req, res) => {
 });
 
 // ─── Marketplace: Listings ──────────────────────────────────────────────────
-app.get('/api/listings', (req, res) => {
+app.get('/api/listings', async (req, res) => {
   try {
     const status = req.query.status || 'open';
-    let sql = `SELECT l.*, u.phone AS farmer_phone FROM listings l LEFT JOIN users u ON l.user_id = u.id`;
-    const params = [];
+    const filter = status !== 'all' ? { status } : {};
+    const listings = await col('listings').find(filter, { projection: { _id: 0 } }).sort({ created_at: -1 }).toArray();
 
-    if (status !== 'all') {
-      sql += ` WHERE l.status = ?`;
-      params.push(status);
+    const userIds = [...new Set(listings.map(l => l.user_id).filter(Boolean))];
+    const users = userIds.length
+      ? await col('users').find({ id: { $in: userIds } }, { projection: { _id: 0, id: 1, phone: 1 } }).toArray()
+      : [];
+    const phoneMap = new Map(users.map(u => [u.id, u.phone]));
+
+    const listingIds = listings.map(l => l.id);
+    const allOffers = listingIds.length
+      ? await col('offers').find({ listing_id: { $in: listingIds } }, { projection: { _id: 0 } }).sort({ created_at: -1 }).toArray()
+      : [];
+    const offerMap = new Map();
+    for (const o of allOffers) {
+      if (!offerMap.has(o.listing_id)) offerMap.set(o.listing_id, []);
+      offerMap.get(o.listing_id).push(o);
     }
-    sql += ` ORDER BY l.created_at DESC`;
 
-    const listings = queryAll(sql, params);
     const withOffers = listings.map(l => ({
       ...l,
-      offers: queryAll('SELECT * FROM offers WHERE listing_id = ? ORDER BY created_at DESC', [l.id])
+      farmer_phone: phoneMap.get(l.user_id) || null,
+      offers: offerMap.get(l.id) || []
     }));
 
     res.json({ success: true, count: withOffers.length, data: withOffers });
@@ -902,7 +1040,7 @@ app.get('/api/listings', (req, res) => {
   }
 });
 
-app.post('/api/listings', optionalAuth, (req, res) => {
+app.post('/api/listings', optionalAuth, async (req, res) => {
   try {
     const { crop_id, crop_name, quantity, expected_price, location, grade } = req.body;
     if (!crop_name || !quantity || !expected_price) {
@@ -913,36 +1051,39 @@ app.post('/api/listings', optionalAuth, (req, res) => {
     const farmerName = req.user ? req.user.name : (req.body.farmer_name || 'স্থানীয় কৃষক');
     const userId = req.user ? req.user.id : 'guest_farmer';
 
-    runSQL(
-      `INSERT INTO listings (id, user_id, farmer_name, crop_id, crop_name, quantity, expected_price, location, grade, status, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', datetime('now'))`,
-      [id, userId, farmerName, crop_id || 1, crop_name, parseFloat(quantity), parseFloat(expected_price), location || 'নিকটস্থ আড়ত', grade || 'A']
-    );
-
-    const saved = queryOne('SELECT * FROM listings WHERE id = ?', [id]);
-    res.json({ success: true, message: 'সফলভাবে নতুন ফসলের তালিকা যুক্ত হয়েছে!', data: saved });
+    const doc = {
+      id,
+      user_id: userId,
+      farmer_name: farmerName,
+      crop_id: crop_id || 1,
+      crop_name,
+      quantity: parseFloat(quantity),
+      expected_price: parseFloat(expected_price),
+      location: location || 'নিকটস্থ আড়ত',
+      grade: grade || 'A',
+      status: 'open',
+      created_at: nowISO()
+    };
+    await col('listings').insertOne({ ...doc });
+    res.json({ success: true, message: 'সফলভাবে নতুন ফসলের তালিকা যুক্ত হয়েছে!', data: doc });
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
   }
 });
 
 // ─── Direct Home Fresh Vegetable Pre-Orders (বাসা-বাড়ির জন্য ফ্রেশ সবজি অর্ডার) ──
-app.get('/api/home-orders', (req, res) => {
+app.get('/api/home-orders', async (req, res) => {
   try {
     const phone = (req.query.phone || '').trim();
-    let rows;
-    if (phone) {
-      rows = queryAll('SELECT * FROM home_orders WHERE buyer_phone = ? ORDER BY created_at DESC', [phone]);
-    } else {
-      rows = queryAll('SELECT * FROM home_orders ORDER BY created_at DESC LIMIT 50');
-    }
+    const filter = phone ? { buyer_phone: phone } : {};
+    const rows = await col('home_orders').find(filter, { projection: { _id: 0 } }).sort({ created_at: -1 }).limit(50).toArray();
     res.json({ success: true, count: rows.length, data: rows });
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
   }
 });
 
-app.post('/api/home-orders', optionalAuth, (req, res) => {
+app.post('/api/home-orders', optionalAuth, async (req, res) => {
   try {
     const { listing_id, buyer_name, buyer_phone, quantity_kg, delivery_address, delivery_date, note } = req.body;
     const qty = parseFloat(quantity_kg);
@@ -953,57 +1094,53 @@ app.post('/api/home-orders', optionalAuth, (req, res) => {
       });
     }
 
-    const listing = queryOne(
-      `SELECT l.*, u.phone AS farmer_phone FROM listings l LEFT JOIN users u ON l.user_id = u.id WHERE l.id = ?`,
-      [listing_id]
-    );
+    const listing = await col('listings').findOne({ id: listing_id }, { projection: { _id: 0 } });
     if (!listing) {
       return res.status(404).json({ success: false, error: 'ফসলের তালিকাটি পাওয়া যায়নি' });
     }
+    const farmer = listing.user_id ? await col('users').findOne({ id: listing.user_id }, { projection: { phone: 1 } }) : null;
 
     const unitPrice = parseFloat(listing.expected_price) || 0;
     const totalPrice = parseFloat((unitPrice * qty).toFixed(2));
     const id = 'ord_' + uuidv4().substr(0, 10);
 
-    runSQL(
-      `INSERT INTO home_orders (id, listing_id, crop_name, farmer_name, farmer_phone, buyer_name, buyer_phone, quantity_kg, unit_price, total_price, delivery_address, delivery_date, note, status, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', datetime('now'))`,
-      [
-        id,
-        listing_id,
-        listing.crop_name,
-        listing.farmer_name || 'স্থানীয় কৃষক',
-        listing.farmer_phone || null,
-        buyer_name.trim(),
-        buyer_phone.trim(),
-        qty,
-        unitPrice,
-        totalPrice,
-        delivery_address.trim(),
-        delivery_date || '',
-        (note || '').trim()
-      ]
-    );
+    const doc = {
+      id,
+      listing_id,
+      crop_name: listing.crop_name,
+      farmer_name: listing.farmer_name || 'স্থানীয় কৃষক',
+      farmer_phone: farmer ? farmer.phone : null,
+      buyer_name: buyer_name.trim(),
+      buyer_phone: buyer_phone.trim(),
+      quantity_kg: qty,
+      unit_price: unitPrice,
+      total_price: totalPrice,
+      delivery_address: delivery_address.trim(),
+      delivery_date: delivery_date || '',
+      note: (note || '').trim(),
+      status: 'pending',
+      created_at: nowISO()
+    };
+    await col('home_orders').insertOne({ ...doc });
 
-    const saved = queryOne('SELECT * FROM home_orders WHERE id = ?', [id]);
     res.json({
       success: true,
       message: `🌾 আপনার ${qty} কেজি ${listing.crop_name} অর্ডার সফলভাবে কৃষকের কাছে পাঠানো হয়েছে!`,
-      data: saved
+      data: doc
     });
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
   }
 });
 
-app.patch('/api/home-orders/:id', optionalAuth, (req, res) => {
+app.patch('/api/home-orders/:id', optionalAuth, async (req, res) => {
   try {
     const { status } = req.body;
     if (!['pending', 'confirmed', 'delivered', 'cancelled'].includes(status)) {
       return res.status(400).json({ success: false, error: 'অবৈধ স্ট্যাটাস' });
     }
-    runSQL('UPDATE home_orders SET status = ? WHERE id = ?', [status, req.params.id]);
-    const updated = queryOne('SELECT * FROM home_orders WHERE id = ?', [req.params.id]);
+    await col('home_orders').updateOne({ id: req.params.id }, { $set: { status } });
+    const updated = await col('home_orders').findOne({ id: req.params.id }, { projection: { _id: 0 } });
     res.json({ success: true, data: updated });
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
@@ -1011,23 +1148,23 @@ app.patch('/api/home-orders/:id', optionalAuth, (req, res) => {
 });
 
 // ─── Marketplace: Buyer Offers ──────────────────────────────────────────────
-app.post('/api/offers', optionalAuth, (req, res) => {
+app.post('/api/offers', optionalAuth, async (req, res) => {
   try {
     const { listing_id, offer_price, buyer_name, buyer_phone } = req.body;
     if (!listing_id || !offer_price) {
       return res.status(400).json({ success: false, error: 'তালিকা আইডি ও অফারের মূল্য আবশ্যক' });
     }
 
-    const listing = queryOne('SELECT * FROM listings WHERE id = ?', [listing_id]);
+    const listing = await col('listings').findOne({ id: listing_id }, { projection: { _id: 0 } });
     if (!listing) return res.status(404).json({ success: false, error: 'তালিকা পাওয়া যায়নি' });
 
-    // Lookup crop wholesale price from DAM
-    const cropPrice = queryOne(`
-      SELECT p.wholesale FROM dam_prices p
-      JOIN crops c ON c.id = p.crop_id
-      WHERE c.name_bn = ? OR c.id = ?
-      ORDER BY p.id DESC LIMIT 1
-    `, [listing.crop_name, listing.crop_id]);
+    const cropDoc = await col('crops').findOne(
+      { $or: [{ name_bn: listing.crop_name }, { id: listing.crop_id }] },
+      { projection: { id: 1 } }
+    );
+    const cropPrice = cropDoc
+      ? await col('dam_prices').findOne({ crop_id: cropDoc.id }, { sort: { id: -1 }, projection: { wholesale: 1 } })
+      : null;
 
     const basePrice = cropPrice ? cropPrice.wholesale : listing.expected_price;
     const gradeMult = listing.grade === 'A' ? 1.15 : (listing.grade === 'C' ? 0.85 : 1.0);
@@ -1041,45 +1178,59 @@ app.post('/api/offers', optionalAuth, (req, res) => {
     const buyerId = req.user ? req.user.id : 'guest_buyer';
     const bName = req.user ? req.user.name : (buyer_name || 'পাইকারি ক্রেতা');
 
-    runSQL(
-      `INSERT INTO offers (id, listing_id, buyer_id, buyer_name, buyer_phone, offer_price, fair_price, gap_percent, is_fair, status, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', datetime('now'))`,
-      [id, listing_id, buyerId, bName, buyer_phone || '', offer, fairPrice, gap_percent, is_fair ? 1 : 0]
-    );
+    const offerDoc = {
+      id,
+      listing_id,
+      buyer_id: buyerId,
+      buyer_name: bName,
+      buyer_phone: buyer_phone || '',
+      offer_price: offer,
+      fair_price: fairPrice,
+      gap_percent,
+      is_fair: is_fair ? 1 : 0,
+      status: 'pending',
+      counter_price: null,
+      created_at: nowISO()
+    };
+    await col('offers').insertOne({ ...offerDoc });
 
-    // Notify farmer
     if (listing.user_id) {
-      runSQL(
-        `INSERT INTO notifications (id, user_id, title, message, type, created_at)
-         VALUES (?, ?, 'নতুন অফার এসেছে!', ?, 'info', datetime('now'))`,
-        [uuidv4(), listing.user_id, `${bName} আপনার ${listing.crop_name} (${listing.quantity} কেজি) এর জন্য ৳${offer}/কেজি অফার করেছেন।`]
-      );
+      await col('notifications').insertOne({
+        id: uuidv4(),
+        user_id: listing.user_id,
+        title: 'নতুন অফার এসেছে!',
+        message: `${bName} আপনার ${listing.crop_name} (${listing.quantity} কেজি) এর জন্য ৳${offer}/কেজি অফার করেছেন।`,
+        type: 'info',
+        is_read: 0,
+        created_at: nowISO()
+      });
     }
 
-    const saved = queryOne('SELECT * FROM offers WHERE id = ?', [id]);
-    res.json({ success: true, message: 'আপনার অফার কৃষকের কাছে পাঠানো হয়েছে!', data: saved });
+    res.json({ success: true, message: 'আপনার অফার কৃষকের কাছে পাঠানো হয়েছে!', data: offerDoc });
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
   }
 });
 
 // Update Offer (Accept, Decline, Counter)
-app.patch('/api/offers/:id', optionalAuth, (req, res) => {
+app.patch('/api/offers/:id', optionalAuth, async (req, res) => {
   try {
     const { status, counter_price } = req.body;
-    const offer = queryOne('SELECT * FROM offers WHERE id = ?', [req.params.id]);
+    const offer = await col('offers').findOne({ id: req.params.id }, { projection: { _id: 0 } });
     if (!offer) return res.status(404).json({ success: false, error: 'অফার পাওয়া যায়নি' });
 
     if (counter_price) {
-      runSQL('UPDATE offers SET status = ?, counter_price = ? WHERE id = ?', [status || 'countered', parseFloat(counter_price), req.params.id]);
+      await col('offers').updateOne(
+        { id: req.params.id },
+        { $set: { status: status || 'countered', counter_price: parseFloat(counter_price) } }
+      );
     } else {
-      runSQL('UPDATE offers SET status = ? WHERE id = ?', [status, req.params.id]);
+      await col('offers').updateOne({ id: req.params.id }, { $set: { status } });
     }
 
-    // If accepted -> automatically initialize Escrow Transaction
     if (status === 'accepted') {
-      runSQL('UPDATE listings SET status = ? WHERE id = ?', ['accepted', offer.listing_id]);
-      const listing = queryOne('SELECT * FROM listings WHERE id = ?', [offer.listing_id]);
+      await col('listings').updateOne({ id: offer.listing_id }, { $set: { status: 'accepted' } });
+      const listing = await col('listings').findOne({ id: offer.listing_id }, { projection: { _id: 0 } });
       if (listing) {
         const txId = 'tx_' + uuidv4().substr(0, 10);
         const finalPrice = offer.counter_price || offer.offer_price;
@@ -1087,20 +1238,29 @@ app.patch('/api/offers/:id', optionalAuth, (req, res) => {
         const consumerPrice = parseFloat((intermediaryPrice * 1.25).toFixed(2));
         const farmerShare = parseFloat(((finalPrice / consumerPrice) * 100).toFixed(2));
         const txHash = 'TX-BN-' + Math.random().toString(36).substr(2, 9).toUpperCase();
+        const ts = nowISO();
 
-        runSQL(
-          `INSERT INTO transactions (id, listing_id, offer_id, farmer_id, farmer_name, buyer_id, buyer_name,
-            crop_name, quantity, farmer_price, intermediary_price, consumer_price, farmer_share_percent,
-            fair_price, escrow_step, escrow_log, tx_hash, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, datetime('now'), datetime('now'))`,
-          [
-            txId, listing.id, offer.id, listing.user_id, listing.farmer_name, offer.buyer_id, offer.buyer_name,
-            listing.crop_name, listing.quantity, finalPrice, intermediaryPrice, consumerPrice, farmerShare,
-            offer.fair_price || finalPrice,
-            JSON.stringify([{ step: 1, label: 'টাকা এসক্রোতে জমা', hash: txHash, timestamp: new Date().toLocaleString('bn-BD') }]),
-            txHash
-          ]
-        );
+        await col('transactions').insertOne({
+          id: txId,
+          listing_id: listing.id,
+          offer_id: offer.id,
+          farmer_id: listing.user_id,
+          farmer_name: listing.farmer_name,
+          buyer_id: offer.buyer_id,
+          buyer_name: offer.buyer_name,
+          crop_name: listing.crop_name,
+          quantity: listing.quantity,
+          farmer_price: finalPrice,
+          intermediary_price: intermediaryPrice,
+          consumer_price: consumerPrice,
+          farmer_share_percent: farmerShare,
+          fair_price: offer.fair_price || finalPrice,
+          escrow_step: 1,
+          escrow_log: JSON.stringify([{ step: 1, label: 'টাকা এসক্রোতে জমা', hash: txHash, timestamp: new Date().toLocaleString('bn-BD') }]),
+          tx_hash: txHash,
+          created_at: ts,
+          updated_at: ts
+        });
       }
     }
 
@@ -1111,31 +1271,39 @@ app.patch('/api/offers/:id', optionalAuth, (req, res) => {
 });
 
 // ─── Transactions & Escrow Pipeline ─────────────────────────────────────────
-app.get('/api/transactions', (req, res) => {
-  const transactions = queryAll('SELECT * FROM transactions ORDER BY created_at DESC');
-  res.json({ success: true, count: transactions.length, data: transactions });
+app.get('/api/transactions', async (req, res) => {
+  try {
+    const transactions = await col('transactions').find({}, { projection: { _id: 0 } }).sort({ created_at: -1 }).toArray();
+    res.json({ success: true, count: transactions.length, data: transactions });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
 });
 
-app.get('/api/transactions/:id', (req, res) => {
-  const tx = queryOne('SELECT * FROM transactions WHERE id = ?', [req.params.id]);
-  if (!tx) return res.status(404).json({ success: false, error: 'লেনদেন পাওয়া যায়নি' });
+app.get('/api/transactions/:id', async (req, res) => {
   try {
-    tx.escrow_log = JSON.parse(tx.escrow_log || '[]');
-  } catch (e) {
-    tx.escrow_log = [];
+    const tx = await col('transactions').findOne({ id: req.params.id }, { projection: { _id: 0 } });
+    if (!tx) return res.status(404).json({ success: false, error: 'লেনদেন পাওয়া যায়নি' });
+    try {
+      tx.escrow_log = typeof tx.escrow_log === 'string' ? JSON.parse(tx.escrow_log || '[]') : (tx.escrow_log || []);
+    } catch (e) {
+      tx.escrow_log = [];
+    }
+    res.json({ success: true, data: tx });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
   }
-  res.json({ success: true, data: tx });
 });
 
 // Advance Escrow Step
-app.patch('/api/transactions/:id/escrow', (req, res) => {
+app.patch('/api/transactions/:id/escrow', async (req, res) => {
   try {
     const { step } = req.body;
-    const tx = queryOne('SELECT * FROM transactions WHERE id = ?', [req.params.id]);
+    const tx = await col('transactions').findOne({ id: req.params.id }, { projection: { _id: 0 } });
     if (!tx) return res.status(404).json({ success: false, error: 'লেনদেন পাওয়া যায়নি' });
 
     let log = [];
-    try { log = JSON.parse(tx.escrow_log || '[]'); } catch (e) { log = []; }
+    try { log = typeof tx.escrow_log === 'string' ? JSON.parse(tx.escrow_log || '[]') : (tx.escrow_log || []); } catch (e) { log = []; }
 
     const stepLabels = ['টাকা এসক্রোতে জমা', 'ফসল পরিবহন/রওয়ানা', 'ক্রেতা ফসল বুঝে পেয়েছেন', 'কৃষকের অ্যাকাউন্টে টাকা ছাড় সম্পন্ন'];
     const currentStepLabel = stepLabels[step - 1] || 'ধাপ সম্পন্ন';
@@ -1144,18 +1312,19 @@ app.patch('/api/transactions/:id/escrow', (req, res) => {
 
     log.push({ step, label: currentStepLabel, hash, timestamp });
 
-    runSQL(
-      `UPDATE transactions
-       SET escrow_step = ?, escrow_log = ?, updated_at = datetime('now')
-       WHERE id = ?`,
-      [step, JSON.stringify(log), req.params.id]
+    await col('transactions').updateOne(
+      { id: req.params.id },
+      { $set: { escrow_step: step, escrow_log: JSON.stringify(log), updated_at: nowISO() } }
     );
 
-    // If step 4 (Funds Released) -> Increase Farmer & Buyer reputation
     if (step >= 4) {
-      if (tx.farmer_id) runSQL('UPDATE users SET reputation_score = reputation_score + 2, total_deals = total_deals + 1 WHERE id = ?', [tx.farmer_id]);
-      if (tx.buyer_id) runSQL('UPDATE users SET reputation_score = reputation_score + 2, total_deals = total_deals + 1 WHERE id = ?', [tx.buyer_id]);
-      runSQL('UPDATE listings SET status = ? WHERE id = ?', ['completed', tx.listing_id]);
+      if (tx.farmer_id) {
+        await col('users').updateOne({ id: tx.farmer_id }, { $inc: { reputation_score: 2, total_deals: 1 } });
+      }
+      if (tx.buyer_id) {
+        await col('users').updateOne({ id: tx.buyer_id }, { $inc: { reputation_score: 2, total_deals: 1 } });
+      }
+      await col('listings').updateOne({ id: tx.listing_id }, { $set: { status: 'completed' } });
     }
 
     res.json({
@@ -1172,41 +1341,48 @@ app.patch('/api/transactions/:id/escrow', (req, res) => {
 });
 
 // ─── Notifications ──────────────────────────────────────────────────────────
-app.get('/api/notifications', optionalAuth, (req, res) => {
-  const userId = req.user ? req.user.id : null;
-  let sql = 'SELECT * FROM notifications';
-  const params = [];
-  if (userId) {
-    sql += ' WHERE user_id = ? OR user_id IS NULL';
-    params.push(userId);
+app.get('/api/notifications', optionalAuth, async (req, res) => {
+  try {
+    const userId = req.user ? req.user.id : null;
+    const filter = userId ? { $or: [{ user_id: userId }, { user_id: null }] } : {};
+    const list = await col('notifications').find(filter, { projection: { _id: 0 } }).sort({ created_at: -1 }).limit(20).toArray();
+    res.json({ success: true, data: list });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
   }
-  sql += ' ORDER BY created_at DESC LIMIT 20';
-  const list = queryAll(sql, params);
-  res.json({ success: true, data: list });
 });
 
 // ─── Admin Management Panel ─────────────────────────────────────────────────
 
 // Admin Analytics Overview
-app.get('/api/admin/stats', authMiddleware, adminOnly, (req, res) => {
+app.get('/api/admin/stats', authMiddleware, adminOnly, async (req, res) => {
   try {
-    const userCount = queryOne('SELECT COUNT(*) as c FROM users').c;
-    const cropCount = queryOne('SELECT COUNT(*) as c FROM crops').c;
-    const listingCount = queryOne('SELECT COUNT(*) as c FROM listings').c;
-    const activeListings = queryOne("SELECT COUNT(*) as c FROM listings WHERE status = 'open'").c;
-    const txCount = queryOne('SELECT COUNT(*) as c FROM transactions').c;
-    const disputeCount = queryOne('SELECT COUNT(*) as c FROM disputes').c;
+    const [userCount, cropCount, listingCount, activeListings, txCount, disputeCount, allTx, latestPrices, allCrops] = await Promise.all([
+      col('users').countDocuments(),
+      col('crops').countDocuments(),
+      col('listings').countDocuments(),
+      col('listings').countDocuments({ status: 'open' }),
+      col('transactions').countDocuments(),
+      col('disputes').countDocuments(),
+      col('transactions').find({}, { projection: { farmer_price: 1, quantity: 1 } }).toArray(),
+      col('dam_prices').find({}, { projection: { _id: 0 } }).sort({ id: -1 }).limit(8).toArray(),
+      col('crops').find({}, { projection: { _id: 0 } }).toArray()
+    ]);
 
-    const totalVolume = queryAll('SELECT farmer_price, quantity FROM transactions')
-      .reduce((acc, t) => acc + (t.farmer_price * t.quantity), 0);
-
-    const priceAlerts = queryAll(`
-      SELECT c.name_bn, c.icon, p.wholesale, p.retail, p.trend, p.market, p.date_bn
-      FROM crops c
-      JOIN dam_prices p ON c.id = p.crop_id
-      ORDER BY p.id DESC
-      LIMIT 8
-    `);
+    const totalVolume = allTx.reduce((acc, t) => acc + ((t.farmer_price || 0) * (t.quantity || 0)), 0);
+    const cropMap = new Map(allCrops.map(c => [c.id, c]));
+    const priceAlerts = latestPrices.map(p => {
+      const c = cropMap.get(p.crop_id) || {};
+      return {
+        name_bn: c.name_bn,
+        icon: c.icon,
+        wholesale: p.wholesale,
+        retail: p.retail,
+        trend: p.trend,
+        market: p.market,
+        date_bn: p.date_bn
+      };
+    });
 
     res.json({
       success: true,
@@ -1227,40 +1403,51 @@ app.get('/api/admin/stats', authMiddleware, adminOnly, (req, res) => {
 });
 
 // Admin: Manage Users
-app.get('/api/admin/users', authMiddleware, adminOnly, (req, res) => {
-  const users = queryAll('SELECT id, name, phone, role, reputation_score, total_deals, location, created_at FROM users ORDER BY created_at DESC');
-  res.json({ success: true, data: users });
+app.get('/api/admin/users', authMiddleware, adminOnly, async (req, res) => {
+  try {
+    const users = await col('users')
+      .find({}, { projection: { _id: 0, password_hash: 0 } })
+      .sort({ created_at: -1 })
+      .toArray();
+    res.json({ success: true, data: users });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
 });
 
-app.delete('/api/admin/users/:id', authMiddleware, adminOnly, (req, res) => {
-  if (req.params.id === 'usr_admin') {
-    return res.status(400).json({ success: false, error: 'সুপার অ্যাডমিন ডিলিট করা সম্ভব নয়' });
+app.delete('/api/admin/users/:id', authMiddleware, adminOnly, async (req, res) => {
+  try {
+    if (req.params.id === 'usr_admin') {
+      return res.status(400).json({ success: false, error: 'সুপার অ্যাডমিন ডিলিট করা সম্ভব নয়' });
+    }
+    await col('users').deleteOne({ id: req.params.id });
+    res.json({ success: true, message: 'ইউজার মুছে ফেলা হয়েছে' });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
   }
-  runSQL('DELETE FROM users WHERE id = ?', [req.params.id]);
-  res.json({ success: true, message: 'ইউজার মুছে ফেলা হয়েছে' });
 });
 
 // Admin: Add / Update Crop Benchmark Prices
-app.post('/api/admin/prices', authMiddleware, adminOnly, (req, res) => {
+app.post('/api/admin/prices', authMiddleware, adminOnly, async (req, res) => {
   try {
     const { crop_id, wholesale, retail, date_bn, market, trend } = req.body;
     if (!crop_id || !wholesale || !retail) {
       return res.status(400).json({ success: false, error: 'ফসলের আইডি, পাইকারি ও খুচরা দর দিন' });
     }
 
-    runSQL(
-      `INSERT INTO dam_prices (crop_id, wholesale, retail, date_bn, date_en, market, trend, source, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, 'DAM (অ্যাডমিন আপডেট)', datetime('now'))`,
-      [
-        parseInt(crop_id),
-        parseFloat(wholesale),
-        parseFloat(retail),
-        date_bn || '২০২৪-১১-১৭',
-        new Date().toISOString().split('T')[0],
-        market || 'কারওয়ান বাজার',
-        trend || 'stable'
-      ]
-    );
+    const nextId = await getNextId('dam_prices');
+    await col('dam_prices').insertOne({
+      id: nextId,
+      crop_id: parseInt(crop_id, 10),
+      wholesale: parseFloat(wholesale),
+      retail: parseFloat(retail),
+      date_bn: date_bn || '২০২৪-১১-১৭',
+      date_en: new Date().toISOString().split('T')[0],
+      market: market || 'কারওয়ান বাজার',
+      trend: trend || 'stable',
+      source: 'DAM (অ্যাডমিন আপডেট)',
+      created_at: nowISO()
+    });
 
     res.json({ success: true, message: 'সরকারি বাজার দর আপডেট সম্পন্ন হয়েছে!' });
   } catch (err) {
@@ -1269,27 +1456,38 @@ app.post('/api/admin/prices', authMiddleware, adminOnly, (req, res) => {
 });
 
 // Admin: Add New Crop
-app.post('/api/admin/crops', authMiddleware, adminOnly, (req, res) => {
+app.post('/api/admin/crops', authMiddleware, adminOnly, async (req, res) => {
   try {
     const { name_bn, name_en, category, is_perishable, icon, unit, wholesale, retail } = req.body;
     if (!name_bn || !wholesale || !retail) {
       return res.status(400).json({ success: false, error: 'ফসলের নাম ও প্রাথমিক দর দিন' });
     }
 
-    runSQL(
-      `INSERT INTO crops (name_bn, name_en, category, is_perishable, icon, unit, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, datetime('now'))`,
-      [name_bn, name_en || name_bn, category || 'সবজি', is_perishable ? 1 : 0, icon || '🌿', unit || 'কেজি']
-    );
+    const cropId = await getNextId('crops');
+    await col('crops').insertOne({
+      id: cropId,
+      name_bn,
+      name_en: name_en || name_bn,
+      category: category || 'সবজি',
+      is_perishable: is_perishable ? 1 : 0,
+      icon: icon || '🌿',
+      unit: unit || 'কেজি',
+      created_at: nowISO()
+    });
 
-    const newCrop = queryOne('SELECT id FROM crops WHERE name_bn = ? ORDER BY id DESC LIMIT 1', [name_bn]);
-    if (newCrop) {
-      runSQL(
-        `INSERT INTO dam_prices (crop_id, wholesale, retail, date_bn, date_en, market, trend, source)
-         VALUES (?, ?, ?, '২০২৪-১১-১৭', '2024-11-17', 'কারওয়ান বাজার', 'stable', 'DAM')`,
-        [newCrop.id, parseFloat(wholesale), parseFloat(retail)]
-      );
-    }
+    const priceId = await getNextId('dam_prices');
+    await col('dam_prices').insertOne({
+      id: priceId,
+      crop_id: cropId,
+      wholesale: parseFloat(wholesale),
+      retail: parseFloat(retail),
+      date_bn: '২০২৪-১১-১৭',
+      date_en: '2024-11-17',
+      market: 'কারওয়ান বাজার',
+      trend: 'stable',
+      source: 'DAM',
+      created_at: nowISO()
+    });
 
     res.json({ success: true, message: 'নতুন ফসল ও মূল্য তালিকায় সফলভাবে যোগ হয়েছে!' });
   } catch (err) {
@@ -1298,17 +1496,20 @@ app.post('/api/admin/crops', authMiddleware, adminOnly, (req, res) => {
 });
 
 // ─── KPI & Global Analytics ─────────────────────────────────────────────────
-app.get('/api/kpi', (req, res) => {
+app.get('/api/kpi', async (req, res) => {
   try {
-    const transactions = queryAll('SELECT * FROM transactions');
-    const scores = queryAll('SELECT * FROM middleman_scores');
-    const listings = queryAll('SELECT * FROM listings');
-    const disputes = queryAll('SELECT * FROM disputes');
+    const [transactions, scores, listings, disputesCount, cropsCount] = await Promise.all([
+      col('transactions').find({}, { projection: { escrow_step: 1, farmer_share_percent: 1 } }).toArray(),
+      col('middleman_scores').find({}, { projection: { is_fair: 1, total_loss: 1 } }).toArray(),
+      col('listings').find({}, { projection: { status: 1 } }).toArray(),
+      col('disputes').countDocuments(),
+      col('crops').countDocuments()
+    ]);
 
     const completed = transactions.filter(t => t.escrow_step >= 4);
     const avg_farmer_share = completed.length
       ? completed.reduce((s, t) => s + (t.farmer_share_percent || 0), 0) / completed.length
-      : 61.5; // Benchmark default
+      : 61.5;
 
     const total_underpayment = scores.filter(s => !s.is_fair)
       .reduce((s, m) => s + (m.total_loss || 0), 0);
@@ -1324,8 +1525,8 @@ app.get('/api/kpi', (req, res) => {
         total_underpayment_identified: parseFloat(total_underpayment.toFixed(2)),
         total_listings: listings.length,
         open_listings: listings.filter(l => l.status === 'open').length,
-        total_disputes: disputes.length,
-        supported_crops: queryOne('SELECT COUNT(*) as c FROM crops').c
+        total_disputes: disputesCount,
+        supported_crops: cropsCount
       }
     });
   } catch (err) {
@@ -1334,39 +1535,75 @@ app.get('/api/kpi', (req, res) => {
 });
 
 // Demo Data Seed
-app.post('/api/demo-seed', (req, res) => {
+app.post('/api/demo-seed', async (req, res) => {
   try {
-    // Delete existing demo records if present to avoid unique constraint collision
-    runSQL("DELETE FROM listings WHERE id = 'lst_demo_01'");
-    runSQL("DELETE FROM offers WHERE id IN ('ofr_demo_01', 'ofr_demo_02')");
-    runSQL("DELETE FROM middleman_scores WHERE id = 'mms_demo_01'");
+    await Promise.all([
+      col('listings').deleteOne({ id: 'lst_demo_01' }),
+      col('offers').deleteMany({ id: { $in: ['ofr_demo_01', 'ofr_demo_02'] } }),
+      col('middleman_scores').deleteOne({ id: 'mms_demo_01' })
+    ]);
 
-    // 1. Seed demo listing
     const listingId = 'lst_demo_01';
-    runSQL(
-      `INSERT INTO listings (id, user_id, farmer_name, crop_id, crop_name, quantity, expected_price, location, grade, status, created_at)
-       VALUES (?, 'usr_farmer', 'রহিম মিয়া', 1, 'টমেটো', 120, 36, 'নরসিংদী বাজার', 'A', 'open', datetime('now'))`,
-      [listingId]
-    );
+    const ts = nowISO();
+    await col('listings').insertOne({
+      id: listingId,
+      user_id: 'usr_farmer',
+      farmer_name: 'রহিম মিয়া',
+      crop_id: 1,
+      crop_name: 'টমেটো',
+      quantity: 120,
+      expected_price: 36,
+      location: 'নরসিংদী বাজার',
+      grade: 'A',
+      status: 'open',
+      created_at: ts
+    });
 
-    // 2. Seed 2 offers (one unfair, one fair)
-    runSQL(
-      `INSERT INTO offers (id, listing_id, buyer_id, buyer_name, buyer_phone, offer_price, fair_price, gap_percent, is_fair, status, created_at)
-       VALUES (?, ?, 'usr_buyer_bad', 'স্থানীয় ফড়িয়া / দালাল', '01711111111', 25, 40.25, 37.89, 0, 'pending', datetime('now'))`,
-      ['ofr_demo_01', listingId]
-    );
+    await col('offers').insertMany([
+      {
+        id: 'ofr_demo_01',
+        listing_id: listingId,
+        buyer_id: 'usr_buyer_bad',
+        buyer_name: 'স্থানীয় ফড়িয়া / দালাল',
+        buyer_phone: '01711111111',
+        offer_price: 25,
+        fair_price: 40.25,
+        gap_percent: 37.89,
+        is_fair: 0,
+        status: 'pending',
+        counter_price: null,
+        created_at: ts
+      },
+      {
+        id: 'ofr_demo_02',
+        listing_id: listingId,
+        buyer_id: 'usr_buyer',
+        buyer_name: 'ঢাকা কারওয়ান বাজার আড়ত',
+        buyer_phone: '01900000000',
+        offer_price: 41,
+        fair_price: 40.25,
+        gap_percent: -1.86,
+        is_fair: 1,
+        status: 'pending',
+        counter_price: null,
+        created_at: ts
+      }
+    ]);
 
-    runSQL(
-      `INSERT INTO offers (id, listing_id, buyer_id, buyer_name, buyer_phone, offer_price, fair_price, gap_percent, is_fair, status, created_at)
-       VALUES (?, ?, 'usr_buyer', 'ঢাকা কারওয়ান বাজার আড়ত', '01900000000', 41, 40.25, -1.86, 1, 'pending', datetime('now'))`,
-      ['ofr_demo_02', listingId]
-    );
-
-    // 3. Seed middleman calculation
-    runSQL(
-      `INSERT INTO middleman_scores (id, user_id, crop_id, crop_name, grade, fair_price, offer_price, quantity, gap_percent, total_loss, is_fair, created_at)
-       VALUES ('mms_demo_01', 'usr_farmer', 1, 'টমেটো', 'A', 40.25, 25, 120, 37.89, 1830.00, 0, datetime('now'))`
-    );
+    await col('middleman_scores').insertOne({
+      id: 'mms_demo_01',
+      user_id: 'usr_farmer',
+      crop_id: 1,
+      crop_name: 'টমেটো',
+      grade: 'A',
+      fair_price: 40.25,
+      offer_price: 25,
+      quantity: 120,
+      gap_percent: 37.89,
+      total_loss: 1830.00,
+      is_fair: 0,
+      created_at: ts
+    });
 
     res.json({ success: true, message: 'ডেমো ডেটা সফলভাবে লোড হয়েছে!' });
   } catch (err) {
@@ -1375,9 +1612,13 @@ app.post('/api/demo-seed', (req, res) => {
 });
 
 // Reset
-app.post('/api/reset', (req, res) => {
-  resetDB();
-  res.json({ success: true, message: 'সব ডেটা সফলভাবে রিসেট হয়েছে' });
+app.post('/api/reset', async (req, res) => {
+  try {
+    await resetDB();
+    res.json({ success: true, message: 'সব ডেটা সফলভাবে রিসেট হয়েছে' });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
 });
 
 // Download full project zip
@@ -1402,7 +1643,7 @@ async function startServer() {
     console.log(`\n======================================================`);
     console.log(`🌾 ভরসা (Bhorsha) v2.0 Pro সার্ভার সফলভাবে চালু হয়েছে`);
     console.log(`🔗 লোকাল লিঙ্ক : http://localhost:${PORT}`);
-    console.log(`📊 ডেটাবেস     : SQLite (sql.js) - bhorsha.db`);
+    console.log(`📊 ডেটাবেস     : MongoDB`);
     console.log(`🛡️  অ্যাডমিন লগইন: 01700000000 (পাসওয়ার্ড: admin123)`);
     console.log(`👨‍🌾 কৃষক লগইন   : 01800000000 (পাসওয়ার্ড: farmer123)`);
     console.log(`🏪 ক্রেতা লগইন   : 01900000000 (পাসওয়ার্ড: buyer123)`);
